@@ -136,10 +136,11 @@ class CaseFlowTest {
         val (inst, slug) = w.institution()
         val admin = client.login(slug, w.user(inst, "institution_admin").second)
         assertEquals(HttpStatusCode.Forbidden, client.call("GET", "/v1/cases", admin).status)
-        val created = client.call("POST", "/v1/admin/users", admin, mapOf("email" to "new.investigator@test.ke", "displayName" to "New Inv", "role" to "investigator", "password" to "a long enough password"))
+        val newPassword = randomSecret()
+        val created = client.call("POST", "/v1/admin/users", admin, mapOf("email" to "new.investigator@test.ke", "displayName" to "New Inv", "role" to "investigator", "password" to newPassword))
         assertEquals(HttpStatusCode.Created, created.status)
-        client.login(slug, "new.investigator@test.ke", "a long enough password")
-        assertEquals("email_taken", client.call("POST", "/v1/admin/users", admin, mapOf("email" to "NEW.investigator@test.ke", "displayName" to "Dup", "role" to "investigator", "password" to "a long enough password")).error)
+        client.login(slug, "new.investigator@test.ke", newPassword)
+        assertEquals("email_taken", client.call("POST", "/v1/admin/users", admin, mapOf("email" to "NEW.investigator@test.ke", "displayName" to "Dup", "role" to "investigator", "password" to newPassword)).error)
         assertEquals("password_too_short", client.call("POST", "/v1/admin/users", admin, mapOf("email" to "x@test.ke", "displayName" to "X", "role" to "auditor", "password" to "short")).error)
     }
 

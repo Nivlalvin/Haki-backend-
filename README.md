@@ -96,8 +96,8 @@ received ──register──▶ registered ──open investigation──▶ un
 
 ```bash
 # 1. Database roles: an owner for migrations and a separate app role for the API
-psql -U postgres -c "create role hakiflow_owner login password 'change-me'"
-psql -U postgres -c "create role haki_app login password 'change-me' nosuperuser nobypassrls"
+psql -U postgres -c "create role hakiflow_owner login password '<choose a password>'"
+psql -U postgres -c "create role haki_app login password '<choose a password>' nosuperuser nobypassrls"
 psql -U postgres -c "create database hakiflow owner hakiflow_owner"
 
 # 2. Settings

@@ -27,7 +27,8 @@ import java.util.UUID
 object TestDb {
     private val adminUrl = System.getenv("HAKIFLOW_TEST_DB_URL") ?: "jdbc:postgresql://127.0.0.1:5432/postgres?user=postgres"
     const val APP_ROLE = "haki_app_test"
-    private const val APP_PASSWORD = "test-only-password"
+    // Generated per run: no credentials live in the repository.
+    private val APP_PASSWORD = randomSecret()
 
     val name = "hf_test_" + UUID.randomUUID().toString().replace("-", "").take(12)
     private val base = adminUrl.substringBefore("/postgres")
@@ -37,7 +38,8 @@ object TestDb {
     val app: Db by lazy {
         DriverManager.getConnection(adminUrl).use { c ->
             c.createStatement().use { st ->
-                st.execute("do $$ begin if not exists (select from pg_roles where rolname = '$APP_ROLE') then create role $APP_ROLE login password '$APP_PASSWORD' nosuperuser nobypassrls; end if; end $$")
+                st.execute("do $$ begin if not exists (select from pg_roles where rolname = '$APP_ROLE') then create role $APP_ROLE login nosuperuser nobypassrls; end if; end $$")
+                st.execute("alter role $APP_ROLE password '$APP_PASSWORD'")
                 st.execute("create database $name")
             }
         }
@@ -45,6 +47,12 @@ object TestDb {
         Db(Db.pool(url, APP_ROLE, APP_PASSWORD, size = 5))
     }
 }
+
+/** Random per test run; never a literal in the repository. */
+fun randomSecret(): String = UUID.randomUUID().toString() + UUID.randomUUID().toString()
+
+/** Login secret for every user the tests create. */
+val TEST_PASSWORD: String = randomSecret()
 
 class MutableClock(var now: Instant = Instant.parse("2026-12-02T09:00:00Z")) : Clock() {
     override fun getZone() = ZoneOffset.UTC
@@ -94,7 +102,7 @@ class World(val clock: MutableClock = MutableClock(), val ai: FakeAi = FakeAi())
         return id to slug
     }
 
-    fun user(institutionId: UUID, role: String, email: String = "$role-${UUID.randomUUID().toString().take(6)}@test.ke", password: String = "correct horse battery"): Pair<UUID, String> {
+    fun user(institutionId: UUID, role: String, email: String = "$role-${UUID.randomUUID().toString().take(6)}@test.ke", password: String = TEST_PASSWORD): Pair<UUID, String> {
         val id = UUID.randomUUID()
         TestDb.app.tx(institutionId) {
             update("insert into users (id, institution_id, email, display_name, password_hash, role) values (?, ?, ?, ?, ?, ?)",
@@ -138,7 +146,7 @@ fun toJson(v: Any?): JsonElement = when (v) {
     else -> error("unsupported ${v::class}")
 }
 
-suspend fun HttpClient.login(slug: String, email: String, password: String = "correct horse battery"): String {
+suspend fun HttpClient.login(slug: String, email: String, password: String = TEST_PASSWORD): String {
     val r = call("POST", "/v1/auth/login", body = mapOf("institution" to slug, "email" to email, "password" to password))
     check(r.status == HttpStatusCode.OK) { "login failed: ${r.status} ${r.body}" }
     return r["token"]!!

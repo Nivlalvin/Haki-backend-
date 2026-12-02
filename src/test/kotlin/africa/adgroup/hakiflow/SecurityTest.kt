@@ -37,9 +37,9 @@ class SecurityTest {
         val (inst, slug) = w.institution()
         val (_, email) = w.user(inst, "supervisor")
         for (body in listOf(
-            mapOf("institution" to slug, "email" to email, "password" to "wrong password!!"),
-            mapOf("institution" to slug, "email" to "nobody@test.ke", "password" to "whatever123456"),
-            mapOf("institution" to "no-such-inst", "email" to email, "password" to "correct horse battery"),
+            mapOf("institution" to slug, "email" to email, "password" to randomSecret()),
+            mapOf("institution" to slug, "email" to "nobody@test.ke", "password" to randomSecret()),
+            mapOf("institution" to "no-such-inst", "email" to email, "password" to TEST_PASSWORD),
         )) {
             val r = client.call("POST", "/v1/auth/login", body = body)
             assertEquals(HttpStatusCode.Unauthorized, r.status)
@@ -51,8 +51,8 @@ class SecurityTest {
     fun `account locks after repeated failures`() = runApp { w ->
         val (inst, slug) = w.institution()
         val (_, email) = w.user(inst, "supervisor")
-        repeat(5) { client.call("POST", "/v1/auth/login", body = mapOf("institution" to slug, "email" to email, "password" to "wrong password!!")) }
-        val r = client.call("POST", "/v1/auth/login", body = mapOf("institution" to slug, "email" to email, "password" to "correct horse battery"))
+        repeat(5) { client.call("POST", "/v1/auth/login", body = mapOf("institution" to slug, "email" to email, "password" to randomSecret())) }
+        val r = client.call("POST", "/v1/auth/login", body = mapOf("institution" to slug, "email" to email, "password" to TEST_PASSWORD))
         assertEquals(HttpStatusCode.Locked, r.status)
         w.clock.now = w.clock.now.plus(Duration.ofMinutes(16))
         client.login(slug, email) // lock expired
