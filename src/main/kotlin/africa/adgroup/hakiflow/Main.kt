@@ -18,7 +18,13 @@ import kotlin.system.exitProcess
  *   bootstrap <slug> <name> <admin-email>   create an institution and its first administrator
  */
 fun main(args: Array<String>) {
-    val config = Config.fromEnv()
+    val config = try {
+        Config.fromEnv()
+    } catch (e: ConfigError) {
+        // Refuse to start: list every problem at once, never the values.
+        System.err.println(e.message)
+        exitProcess(78) // EX_CONFIG
+    }
     when (args.firstOrNull() ?: "serve") {
         "migrate" -> {
             require(config.migrationUser.isNotBlank()) { "HAKIFLOW_DB_MIGRATION_USER is required for migrate" }
@@ -33,10 +39,22 @@ fun main(args: Array<String>) {
             val db = Db(Db.pool(config.dbUrl, config.dbUser, config.dbPassword))
             val deps = Deps(config, db, config.ai?.let { HttpAiGateway(it) })
             if (config.ai == null) println("HAKIFLOW_AI_URL not set: AI endpoints will return 503")
+            if (config.workersEnabled) startWorkers(deps)
             embeddedServer(Netty, port = config.port) { module(deps) }.start(wait = true)
         }
         else -> { System.err.println("unknown command"); exitProcess(2) }
     }
+}
+
+/** Background delivery of the outbox and re-scanning of unscanned uploads. */
+fun startWorkers(d: Deps) {
+    val log = org.slf4j.LoggerFactory.getLogger("hakiflow.workers")
+    val pool = java.util.concurrent.Executors.newScheduledThreadPool(2) { r -> Thread(r, "hakiflow-worker").apply { isDaemon = true } }
+    fun every(seconds: Long, name: String, job: () -> Unit) = pool.scheduleWithFixedDelay({
+        try { job() } catch (e: Exception) { log.error("$name failed", e) }
+    }, seconds, seconds, java.util.concurrent.TimeUnit.SECONDS)
+    every(5, "outbox") { d.outbox.runOnce() }
+    every(60, "rescan") { d.attachments.rescan() }
 }
 
 /** Creates the institution, a starter category list, and an administrator whose one-time password is printed once. */

@@ -23,6 +23,9 @@ dependencies {
     implementation("org.flywaydb:flyway-core:13.13.0")
     implementation("org.flywaydb:flyway-database-postgresql:13.13.0")
     implementation("ch.qos.logback:logback-classic:1.6.8")
+    implementation(platform("software.amazon.awssdk:bom:2.58.0"))
+    implementation("software.amazon.awssdk:s3") { exclude(group = "software.amazon.awssdk", module = "apache-client"); exclude(group = "software.amazon.awssdk", module = "netty-nio-client") }
+    implementation("software.amazon.awssdk:url-connection-client")
 
     testImplementation(kotlin("test"))
     testImplementation("io.ktor:ktor-server-test-host-jvm:$ktor")

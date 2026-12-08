@@ -21,6 +21,8 @@ import java.util.UUID
 
 val AI_TASKS = setOf("classify", "summarize", "extract", "detect_pii")
 
+private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
+
 @Serializable
 data class SuggestionView(
     val id: String, val caseId: String, val task: String,
@@ -54,10 +56,15 @@ class SuggestionService(private val db: Db, private val cases: CaseService, priv
             val docs = cases.documents(this, p, caseId, withText = true, ids = documentIds)
             if (docs.isEmpty() || (documentIds != null && docs.size != documentIds.toSet().size)) throw ApiError(422, "invalid_documents")
             val taxonomy = query("select code from institution_categories where institution_id = ? and active order by code", p.institutionId) { it.getString(1) }
+            // Identity of the submitter, masked by the AI service before any external model sees the text.
+            val terms = one("select submitter_name, submitter_contact from cases where id = ? and institution_id = ?", caseId, p.institutionId) {
+                listOfNotNull(it.getString(1), it.getString(2))
+            }.orEmpty().map(String::trim).filter { it.length >= 2 }
             AiTaskRequest(
                 context = AiContext(suggestionId.toString(), p.institutionId.toString(), case.reference, p.userId.toString()),
                 documents = docs.map { AiDocument(it.id, it.title, it.text!!) },
                 taxonomy = taxonomy.ifEmpty { null },
+                redaction_terms = terms,
             ) to docs.map { UUID.fromString(it.id) }
         }
 
@@ -72,6 +79,15 @@ class SuggestionService(private val db: Db, private val cases: CaseService, priv
         if (result.request_id != suggestionId.toString() || result.tenant_id != p.institutionId.toString() || !result.advisory)
             throw ApiError(502, "ai_response_mismatch")
         if (result.status !in setOf("completed", "needs_review", "declined", "failed")) throw ApiError(502, "ai_response_invalid")
+        // The model was unavailable: nothing is stored as a suggestion; the case goes to manual triage.
+        if (result.fallback == "manual_triage") {
+            db.io(p.institutionId) {
+                Audit.write(this, p.institutionId, p.userId, "ai.unavailable", "case", caseId, mapOf("task" to task, "fallback" to "manual_triage",
+                    "error" to (result.error as? JsonObject)?.get("code")?.jsonPrimitive?.contentOrNull,
+                    "model_id" to result.provenance.str("model_requested"), "prompt_version" to result.provenance.str("prompt_version")))
+            }
+            throw ApiError(503, "ai_unavailable_manual_triage")
+        }
 
         // 3. Store it as a pending suggestion.
         return db.io(p.institutionId) {
@@ -87,8 +103,12 @@ class SuggestionService(private val db: Db, private val cases: CaseService, priv
             )
             Audit.write(this, p.institutionId, p.userId, "ai.suggestion_created", "ai_suggestion", suggestionId,
                 mapOf("case_id" to caseId.toString(), "task" to task, "ai_status" to result.status,
-                    "prompt_version" to result.provenance["prompt_version"]?.jsonPrimitive?.contentOrNull,
-                    "model_served" to result.provenance["model_served"]?.jsonPrimitive?.contentOrNull))
+                    "prompt_version" to result.provenance.str("prompt_version"),
+                    "model_id" to result.provenance.str("model_served"),
+                    "input_hash" to result.provenance.str("input_sha256"),
+                    "output_hash" to result.provenance.str("output_sha256"),
+                    "latency_ms" to result.provenance.str("latency_ms"),
+                    "redaction_applied" to result.provenance.str("redaction_applied")))
             get(this, p, suggestionId)
         }
     }

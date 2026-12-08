@@ -69,6 +69,7 @@ class FakeAi : AiGateway {
     }
     var tamperTenant = false
     var fail = false
+    var fallback: String? = null
     val calls = mutableListOf<Pair<String, AiTaskRequest>>()
 
     override fun run(task: String, request: AiTaskRequest): AiTaskResult {
@@ -79,17 +80,54 @@ class FakeAi : AiGateway {
             tenant_id = if (tamperTenant) UUID.randomUUID().toString() else request.context.tenant_id,
             status = status, advisory = true, requires_human_review = true, review_reasons = reasons,
             output = if (status in setOf("completed", "needs_review")) output else null,
+            fallback = fallback,
             provenance = buildJsonObject { put("task", task); put("prompt_version", "$task.v1"); put("model_served", "fake-model") },
         )
     }
 }
 
-class World(val clock: MutableClock = MutableClock(), val ai: FakeAi = FakeAi()) {
+/** Infected if the bytes contain the EICAR test signature; `down` simulates clamd being unreachable. */
+class FakeScanner : africa.adgroup.hakiflow.files.Scanner {
+    var down = false
+    var scans = 0
+    override fun scan(data: java.io.InputStream): africa.adgroup.hakiflow.files.ScanResult {
+        scans++
+        if (down) return africa.adgroup.hakiflow.files.ScanResult.Error("clamd unreachable")
+        return if (String(data.readBytes(), Charsets.ISO_8859_1).contains("EICAR-STANDARD-ANTIVIRUS-TEST-FILE"))
+            africa.adgroup.hakiflow.files.ScanResult.Infected("Win.Test.EICAR_HDB-1")
+        else africa.adgroup.hakiflow.files.ScanResult.Clean
+    }
+}
+
+/** Records messages instead of sending them; `failWith` makes every send throw. */
+class RecordingSender : africa.adgroup.hakiflow.notify.EmailSender, africa.adgroup.hakiflow.notify.SmsSender {
+    data class Msg(val to: String, val subject: String?, val text: String)
+    val sent = mutableListOf<Msg>()
+    var failWith: (() -> Exception)? = null
+    private var n = 0
+    override fun send(to: String, subject: String, text: String) = record(to, subject, text)
+    override fun send(to: String, text: String) = record(to, null, text)
+    private fun record(to: String, subject: String?, text: String): africa.adgroup.hakiflow.notify.Sent {
+        failWith?.let { throw it() }
+        sent += Msg(to, subject, text)
+        return africa.adgroup.hakiflow.notify.Sent("recording", "rec-${UUID.randomUUID()}-${n++}")
+    }
+}
+
+val MFA_TEST_KEY: ByteArray = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+val WEBHOOK_SECRET: String = randomSecret()
+
+class World(val clock: MutableClock = MutableClock(), val ai: FakeAi = FakeAi(), val scanner: FakeScanner = FakeScanner()) {
+    val storageDir: java.nio.file.Path = java.nio.file.Files.createTempDirectory("hf-objects")
+    val sender = RecordingSender()
     val config = Config(
         dbUrl = TestDb.url, dbUser = TestDb.APP_ROLE, dbPassword = "", migrationUser = "", migrationPassword = "",
-        appRole = TestDb.APP_ROLE, port = 0, ai = null, passwordIterations = 1_000,
+        appRole = TestDb.APP_ROLE, port = 0, ai = null, passwordIterations = 1_000, production = false,
+        publicUrl = "https://app.hakiflow.test", mfaKey = MFA_TEST_KEY, smsWebhookSecret = WEBHOOK_SECRET,
+        maxUploadBytes = 1024 * 1024, workersEnabled = false,
     )
-    val deps = Deps(config, TestDb.app, ai, clock)
+    val deps = Deps(config, TestDb.app, ai, clock, africa.adgroup.hakiflow.files.FilesystemStorage(storageDir), scanner,
+        africa.adgroup.hakiflow.notify.NotificationAdapter(sender, sender))
     private val passwords = Passwords(1_000)
 
     fun institution(slug: String = "inst-" + UUID.randomUUID().toString().take(8)): Pair<UUID, String> {

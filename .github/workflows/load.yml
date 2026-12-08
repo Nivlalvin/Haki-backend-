@@ -1,0 +1,56 @@
+# Manual: builds the API, starts it against a throwaway PostgreSQL with two
+# institutions, and runs the backend k6 scripts.
+name: load
+on:
+  workflow_dispatch:
+    inputs:
+      duration: { description: "tenant-reads duration", default: "1m" }
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_HOST_AUTH_METHOD: trust }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew installDist
+      - name: Start API with two institutions
+        run: |
+          APP_PW=$(openssl rand -hex 24)
+          psql -h 127.0.0.1 -U postgres -c "create role haki_app login password '$APP_PW' nosuperuser nobypassrls"
+          cat > ci.env <<ENV
+          HAKIFLOW_ENV=development
+          HAKIFLOW_DB_URL=jdbc:postgresql://127.0.0.1:5432/postgres
+          HAKIFLOW_DB_USER=haki_app
+          HAKIFLOW_DB_PASSWORD=$APP_PW
+          HAKIFLOW_DB_MIGRATION_USER=postgres
+          HAKIFLOW_DB_MIGRATION_PASSWORD=
+          HAKIFLOW_MFA_KEY=$(openssl rand -hex 32)
+          ENV
+          set -a; . ./ci.env; set +a
+          build/install/haki-backend/bin/haki-backend migrate
+          tenants="["
+          for s in inst-a inst-b; do
+            pw=$(build/install/haki-backend/bin/haki-backend bootstrap $s "Load $s" admin@$s.test | sed -n 's/.*one-time password: //p')
+            tenants="$tenants{\"slug\":\"$s\",\"adminEmail\":\"admin@$s.test\",\"adminPassword\":\"$pw\"},"
+          done
+          echo "LOAD_TENANTS=${tenants%,}]" >> "$GITHUB_ENV"
+          nohup build/install/haki-backend/bin/haki-backend serve > api.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
+      - uses: grafana/setup-k6-action@v1
+      - run: k6 run -e INSTITUTION=inst-a tests/load/public-intake-burst.js
+      - run: k6 run -e DURATION=${{ inputs.duration }} tests/load/tenant-reads.js
+      - if: always()
+        run: tail -n 200 api.log

@@ -9,6 +9,9 @@ import africa.adgroup.hakiflow.cases.CaseStatus.*
 import africa.adgroup.hakiflow.db.Tx
 import africa.adgroup.hakiflow.db.instant
 import africa.adgroup.hakiflow.db.uuid
+import africa.adgroup.hakiflow.notify.Channel
+import africa.adgroup.hakiflow.notify.Contacts
+import africa.adgroup.hakiflow.notify.Outbox
 import kotlinx.serialization.Serializable
 import java.sql.ResultSet
 import java.time.Clock
@@ -18,6 +21,16 @@ import java.util.UUID
 enum class CaseStatus { received, registered, rejected, under_investigation, resolution_pending, referred, closed }
 
 val PRIORITIES = setOf("low", "normal", "high", "urgent")
+
+/** What a citizen is told for each status. Statuses not listed send nothing. */
+val CITIZEN_STATUS_TEXT = mapOf(
+    received to "has been received",
+    registered to "has been registered for review",
+    rejected to "could not be taken up. You may contact the institution for the reasons",
+    under_investigation to "is now under investigation",
+    referred to "has been referred to another body",
+    closed to "has been closed",
+)
 
 /**
  * Allowed transitions. Anything not listed is refused (409). Each rule names
@@ -77,6 +90,7 @@ class CaseService(private val clock: Clock) {
         )
         insertDocument(tx, institutionId, caseId, "Original submission", "submission", text, createdBy = null)
         Audit.write(tx, institutionId, null, "case.submitted", "case", caseId, mapOf("channel" to "public_web", "anonymous" to anonymous.toString(), "protected" to protectedDisclosure.toString()))
+        notifySubmitter(tx, institutionId, caseId, CaseStatus.received)
         return reference
     }
 
@@ -149,6 +163,27 @@ class CaseService(private val clock: Clock) {
             throw ApiError(403, "forbidden")
         tx.update("update cases set status = ?, status_note = ?, updated_at = ? where id = ? and institution_id = ?", target.name, note, clock.instant(), caseId, p.institutionId)
         Audit.write(tx, p.institutionId, p.userId, "case.status_changed", "case", caseId, mapOf("from" to c.status, "to" to target.name))
+        notifySubmitter(tx, p.institutionId, caseId, target)
+    }
+
+    // ---------------------------------------------------------------- citizen notifications
+
+    /**
+     * Queues a status message to the submitter's contact, in the same transaction
+     * as the change. Only the reference and the new status are sent: never case
+     * details. Anonymous submissions have no contact; protected disclosures get no
+     * automatic messages (a text on a shared phone could expose the whistleblower).
+     */
+    private fun notifySubmitter(tx: Tx, institutionId: UUID, caseId: UUID, status: CaseStatus) {
+        val phrase = CITIZEN_STATUS_TEXT[status] ?: return
+        val row = tx.one(
+            "select reference, submitter_contact, is_protected_disclosure from cases where id = ? and institution_id = ?", caseId, institutionId,
+        ) { Triple(it.getString(1), it.getString(2), it.getBoolean(3)) } ?: return
+        val (reference, contact, protectedDisclosure) = row
+        if (protectedDisclosure) return
+        val (channel, to) = Contacts.parse(contact) ?: return
+        val text = "HakiFlow: your complaint $reference $phrase. Keep this reference for any follow-up."
+        Outbox.enqueue(tx, institutionId, channel, to, if (channel == Channel.email) "Complaint $reference: update" else null, text, "case_status.${status.name}", clock.instant())
     }
 
     // ---------------------------------------------------------------- documents

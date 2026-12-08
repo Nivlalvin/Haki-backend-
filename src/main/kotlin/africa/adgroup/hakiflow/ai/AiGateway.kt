@@ -20,7 +20,13 @@ import javax.crypto.spec.SecretKeySpec
 
 @Serializable data class AiDocument(val document_id: String, val title: String, val text: String)
 @Serializable data class AiContext(val request_id: String, val tenant_id: String, val case_ref: String?, val actor_id: String)
-@Serializable data class AiTaskRequest(val context: AiContext, val documents: List<AiDocument>, val taxonomy: List<String>?)
+@Serializable data class AiTaskRequest(
+    val context: AiContext,
+    val documents: List<AiDocument>,
+    val taxonomy: List<String>?,
+    /** Names and contacts to mask before text leaves for an external model (rehydrated by the AI service). */
+    val redaction_terms: List<String> = emptyList(),
+)
 
 @Serializable
 data class AiTaskResult(
@@ -33,6 +39,8 @@ data class AiTaskResult(
     val output: JsonObject? = null,
     val provenance: JsonObject,
     val error: JsonElement? = null,
+    /** "manual_triage" when the model was unavailable (rate limit, timeout, open circuit). */
+    val fallback: String? = null,
 )
 
 class AiUnavailable(message: String) : Exception(message)
@@ -71,7 +79,7 @@ class HttpAiGateway(private val cfg: AiConfig, private val clock: Clock = Clock.
         val ts = clock.instant().epochSecond.toString()
         val nonce = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         val req = HttpRequest.newBuilder(URI.create(cfg.baseUrl + path))
-            .timeout(Duration.ofMinutes(10))
+            .timeout(cfg.timeout)
             .header("Content-Type", "application/json")
             .header("x-hakiflow-key-id", cfg.keyId)
             .header("x-hakiflow-timestamp", ts)
@@ -81,6 +89,8 @@ class HttpAiGateway(private val cfg: AiConfig, private val clock: Clock = Clock.
             .build()
         val resp = try {
             http.send(req, HttpResponse.BodyHandlers.ofString())
+        } catch (e: java.net.http.HttpTimeoutException) {
+            throw AiUnavailable("AI service timed out")
         } catch (e: java.io.IOException) {
             throw AiUnavailable("AI service unreachable: ${e.javaClass.simpleName}")
         }

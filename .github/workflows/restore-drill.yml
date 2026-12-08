@@ -1,0 +1,90 @@
+# Weekly proof that backups can be restored: downloads the newest dump from the
+# backup bucket, restores it into a throwaway PostgreSQL, recomputes the audit
+# hash chain and checks it against the manifest written at backup time.
+#
+# Repository secrets (all optional; without them a synthetic drill runs and the
+# job is marked with a warning):
+#   BACKUP_S3_ENDPOINT   e.g. https://<account>.r2.cloudflarestorage.com or https://s3.eu-central-003.backblazeb2.com
+#   BACKUP_S3_BUCKET     bucket name (dumps/ and manifests/ prefixes, as written by scripts/backup.sh)
+#   BACKUP_S3_ACCESS_KEY_ID / BACKUP_S3_SECRET_ACCESS_KEY   a read-only key for that bucket
+name: restore-drill
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      RCLONE_CONFIG_BACKUP_TYPE: s3
+      RCLONE_CONFIG_BACKUP_PROVIDER: Other
+      RCLONE_CONFIG_BACKUP_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+      RCLONE_CONFIG_BACKUP_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+      BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-16 rclone
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch newest backup
+        id: fetch
+        run: |
+          mkdir -p drill
+          if [ -z "$BUCKET" ]; then
+            echo "::warning::Backup bucket secrets not set: running a synthetic drill instead of restoring a real backup."
+            echo "mode=synthetic" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          latest=$(rclone lsf "backup:$BUCKET/dumps" --files-only --include 'hakiflow-*.dump' | sort | tail -n 1)
+          [ -n "$latest" ] || { echo "::error::no dumps found in $BUCKET/dumps"; exit 1; }
+          rclone copy "backup:$BUCKET/dumps/$latest" drill/
+          rclone copy "backup:$BUCKET/manifests/${latest%.dump}.manifest.json" drill/ || true
+          age_days=$(( ( $(date -u +%s) - $(date -u -d "$(echo "$latest" | sed -E 's/hakiflow-([0-9]{8})T([0-9]{2})([0-9]{2}).*/\1 \2:\3/')" +%s) ) / 86400 ))
+          echo "newest backup: $latest ($age_days days old)"
+          [ "$age_days" -le 2 ] || { echo "::error::newest backup is $age_days days old"; exit 1; }
+          echo "mode=real" >> "$GITHUB_OUTPUT"
+          echo "dump=drill/$latest" >> "$GITHUB_OUTPUT"
+          echo "manifest=drill/${latest%.dump}.manifest.json" >> "$GITHUB_OUTPUT"
+
+      - name: Synthetic source database
+        if: steps.fetch.outputs.mode == 'synthetic'
+        run: |
+          createdb source
+          psql -X -q -c "create role haki_app login nosuperuser nobypassrls" || true
+          for f in src/main/resources/db/migration/V*.sql; do
+            sed 's/\${appRole}/haki_app/g' "$f" | psql -X -q -v ON_ERROR_STOP=1 -d source
+          done
+          psql -X -q -v ON_ERROR_STOP=1 -d source -c "
+            insert into institutions (id, slug, name) values (gen_random_uuid(), 'drill', 'Drill');
+            insert into audit_log (institution_id, action, entity_type) select id, 'drill.event', 'drill' from institutions, generate_series(1, 100);"
+          PGDATABASE=source BACKUP_DIR=drill scripts/backup.sh
+
+      - name: Restore and verify
+        run: |
+          if [ "${{ steps.fetch.outputs.mode }}" = "real" ]; then
+            manifest="${{ steps.fetch.outputs.manifest }}"; [ -f "$manifest" ] || manifest=""
+            scripts/restore-verify.sh "${{ steps.fetch.outputs.dump }}" $manifest
+          else
+            d=$(ls drill/*.dump | head -n 1)
+            scripts/restore-verify.sh "$d" "${d%.dump}.manifest.json"
+          fi
